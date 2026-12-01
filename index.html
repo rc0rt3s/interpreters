@@ -46,7 +46,7 @@ const mark=s=>{const v=String(s??'').trim();return /^(?:[✓✔☑√]|
 function cleanState(x){if(!x||typeof x!=='object'||Array.isArray(x)||typeof x.meetingTitle!=='string'||!x.selections||Array.isArray(x.selections)||typeof x.selections!=='object')throw Error('Unsupported sync payload.');const selections=blank();for(const b of booths)if(Array.isArray(x?.selections?.[b]))selections[b]=Array.from({length:4},(_,i)=>clean(x.selections[b][i]));let rotaData=null;const r=x?.rotaData;if(r?.days&&Array.isArray(r.days)&&Array.isArray(r.interpreters)){const days=[...new Map(r.days.slice(0,366).filter(d=>d&&normDate(+d.year,+d.month,+d.day)).map(d=>{const z={name:clean(d.name),day:+d.day,month:+d.month,year:+d.year};return [dateKey(z),z]})).values()].sort((a,b)=>dateOrder(a)-dateOrder(b));if(days.length)rotaData={meetingCode:clean(r.meetingCode),days,interpreters:r.interpreters.slice(0,300).filter(p=>p&&booths.includes(p.booth)&&clean(p.name)).map(p=>({booth:p.booth,name:clean(p.name),rawName:clean(p.rawName),marks:Object.fromEntries(days.flatMap(d=>{const k=dateKey(d),v=p.marks?.[k],AM=mark(v?.AM),PM=mark(v?.PM);return AM||PM?[[k,{AM,PM}]]:[]}))}))}}return {meetingTitle:clean(x?.meetingTitle)||'NEW ROTA NEEDED',selections,rotaData,rotaAppliedDayKey:clean(x?.rotaAppliedDayKey,32)}}
 try{state=cleanState(load(key+':state',empty()))}catch{}
 function activeDay(r,now=today()){return r?.days.find(d=>dateKey(d)===dateKey(now))}
-function newDay(s,now=today()){const r=s.rotaData,k=dateKey(now);if(!r||s.rotaAppliedDayKey===k)return false;s.rotaAppliedDayKey=k;s.selections=blank();if(rotaIsExpired(r,now)){s.meetingTitle='NEW ROTA NEEDED';return true}for(const b of booths)s.selections[b]=Array.from({length:4},(_,i)=>daily(r,b,k)[i]?.name||'');return true}
+function newDay(s,now=today()){const r=s.rotaData,k=dateKey(now);if(!r||s.rotaAppliedDayKey===k)return false;const [day,month,year]=s.rotaAppliedDayKey.split('-').map(Number);const alreadyExpired=normDate(year,month,day)&&rotaIsExpired(r,{day,month,year});if(rotaIsExpired(r,now)&&alreadyExpired)return false;s.rotaAppliedDayKey=k;s.selections=blank();if(rotaIsExpired(r,now)){s.meetingTitle='NEW ROTA NEEDED';return true}for(const b of booths)s.selections[b]=Array.from({length:4},(_,i)=>daily(r,b,k)[i]?.name||'');return true}
 function daily(r,b,k){return r.interpreters.filter(p=>p.booth===b&&['AM','PM'].some(t=>works(p.marks[k]?.[t])))}
 function person(b,name){return roster[b].find(p=>norm(p.name)===norm(name))||{name,sets:[],statement:[],email:[]}}
 function rosterName(b,name){return person(b,name).name}
@@ -65,7 +65,7 @@ function urlFor(p){if(!/^\/(?!\/)[^?#\\\s]*$/.test(p)||location.protocol!=='http
 function strongETag(v){return typeof v==='string'&&/^"[^"\r\n]+"$/.test(v)}
 async function request(path,options={}){return fetch(urlFor(path),{...options,credentials:'same-origin',cache:'no-store',redirect:'error',signal:AbortSignal.timeout(12000)})}
 async function pull(path){const res=await request(path);if(!res.ok)throw Error('Shared endpoint returned '+res.status+'.');const tag=res.headers.get('ETag');if(!strongETag(tag))throw Error('Shared endpoint must return a strong ETag.');return [cleanState(await res.json()),tag]}
-async function connect(path){if(busy)return;busy=true;drawStatus();try{const [remote,tag]=await pull(path);endpoint=path;etag=tag;syncGood=true;store(key+':endpoint',path);state=remote;store(key+':state',state);const changed=newDay(state);say('');draw();if(changed){busy=false;await save()}}catch(e){if(path===endpoint){syncGood=false;etag=''}say(e.message+' Local data has not been replaced.')}finally{busy=false;drawStatus()}}
+async function connect(path){if(busy)return;busy=true;drawStatus();try{const [remote,tag]=await pull(path);endpoint=path;etag=tag;syncGood=true;store(key+':endpoint',path);state=remote;const changed=newDay(state);if(!changed)saveLocal();say('');draw();if(changed){busy=false;await save()}}catch(e){if(path===endpoint){syncGood=false;etag=''}say(e.message+' Local data has not been replaced.')}finally{busy=false;drawStatus()}}
 async function save(){saveLocal();if(!endpoint){drawStatus();return}if(!syncGood||!etag){say('Saved on this device only. Reconnect in Sync settings to load the shared copy.');return}busy=true;drawStatus();try{const res=await request(endpoint,{method:'PUT',headers:{'Content-Type':'application/json','If-Match':etag},body:JSON.stringify(state)});if(res.status===412)throw Error('Someone changed the shared rota. Your edit remains local. Reconnecting loads their copy.');const tag=res.headers.get('ETag');if(!res.ok||!strongETag(tag))throw Error('The shared save could not be confirmed. Your edit remains local.');etag=tag;syncGood=true;say('')}catch(e){syncGood=false;etag='';say(e.message)}finally{busy=false;drawStatus()}}
 /* PDF parser: reads coordinates; PDF bytes never enter persistence or sync. */
 const monthNames='january february march april may june july august september october november december'.split(' ');
@@ -86,9 +86,67 @@ const uniqueAnchors=[...new Map(anchors.map(q=>[dateKey(q),q])).values()];const 
 const days=uniqueAnchors.map(a=>{const n=weekday[(new Date(Date.UTC(a.year,a.month-1,a.day)).getUTCDay()+6)%7];const nearby=horizontal.filter(t=>Math.abs(t.y-a.y)<7).map(t=>codeFrom(t.text)).find(Boolean);return {day:a.day,month:a.month,year:a.year,name:n,code:a.code||nearby||''}});
 const boothLabels=items.flatMap(t=>booths.filter(b=>norm(t.text)===norm(b)||norm(t.text)===norm(b+' booth')).map(booth=>({x:t.x+(t.vertical?0:t.w/2),booth})));const interpreters=[], unmatched=[];const toleratedX=columns.length>1?Math.max(3,Math.min(18,Math.min(...columns.slice(1).map((c,i)=>c.x-columns[i].x))*.53)):16;
 const markItems=horizontal.filter(t=>mark(t.text));for(const col of columns){const match=matchName(col.text)||matchName(col.text,boothAt(boothLabels,col.x));if(!match){unmatched.push(col.text);continue}const marks={};for(const s of sessions){const cell=markItems.filter(t=>Math.abs(t.y-s.y)<=5&&Math.abs(t.x+t.w/2-col.x)<=toleratedX).sort((a,b)=>Math.abs(a.x+a.w/2-col.x)-Math.abs(b.x+b.w/2-col.x))[0];if(cell){const k=dateKey(s.d);(marks[k]??={AM:'',PM:''})[s.session]=mark(cell.text)}}interpreters.push({...match,rawName:col.text,marks})}return {meetingCode,days,interpreters,unmatched,sessionCount:sessions.length};}
-function mergePages(pages){const dayMap=new Map(), people=new Map(), unmatched=new Set();let mc='', sessions=0;for(const p of pages){mc||=p.meetingCode;sessions+=p.sessionCount;p.unmatched.forEach(n=>unmatched.add(n));for(const d of p.days){const k=dateKey(d),prior=dayMap.get(k);if(!prior||(!prior.code&&d.code))dayMap.set(k,d)}for(const p2 of p.interpreters){const k=p2.booth+'|'+norm(p2.name),a=people.get(k)||{booth:p2.booth,name:p2.name,rawName:p2.rawName,marks:{}};for(const [d,marks] of Object.entries(p2.marks)){const z=a.marks[d]??={AM:'',PM:''};for(const s of ['AM','PM'])if(works(marks[s])||!z[s])z[s]=marks[s]||z[s]}people.set(k,a)}}const interpreters=[...people.values()],ds=[...dayMap.values()].sort((a,b)=>dateOrder(a)-dateOrder(b));mc||=ds.find(x=>x.code)?.code||'';const variable=interpreters.some(p=>ds.some(d=>['AM','PM'].some(s=>!works(p.marks[dateKey(d)]?.[s]))));const days=ds.map(({code,...d})=>({...d,name:[variable?(code||mc):'',d.name].filter(Boolean).join(' · ')}));return {rota:{meetingCode:mc,days,interpreters},unmatched:[...unmatched],sessions}}
+function mergePages(pages){const dayMap=new Map(), people=new Map(), unmatched=new Set();let mc='', sessions=0;for(const p of pages){mc||=p.meetingCode;sessions+=p.sessionCount;p.unmatched.forEach(n=>unmatched.add(n));for(const d of p.days){const k=dateKey(d),prior=dayMap.get(k);if(!prior||(!prior.code&&d.code))dayMap.set(k,d)}for(const p2 of p.interpreters){const k=p2.booth+'|'+norm(p2.name),a=people.get(k)||{booth:p2.booth,name:p2.name,rawName:p2.rawName,marks:{}};for(const [d,marks] of Object.entries(p2.marks)){const z=a.marks[d]??={AM:'',PM:''};for(const s of ['AM','PM'])if(works(marks[s])||!z[s])z[s]=marks[s]||z[s]}people.set(k,a)}}const interpreters=[...people.values()],ds=[...dayMap.values()].sort((a,b)=>dateOrder(a)-dateOrder(b));mc||=ds.find(x=>x.code)?.code||'';const variable=interpreters.filter(p=>Object.values(p.marks).some(m=>works(m.AM)||works(m.PM))).some(p=>ds.some(d=>['AM','PM'].some(s=>!works(p.marks[dateKey(d)]?.[s]))));const days=ds.map(({code,...d})=>({...d,name:[variable?(code||mc):'',d.name].filter(Boolean).join(' · ')}));return {rota:{meetingCode:mc,days,interpreters},unmatched:[...unmatched],sessions}}
+
+/* PDF text is in page coordinates. Normalize into the displayed viewport before reading the table. */
+function readAcrossPage(rawItems, viewport, transform) {
+  const cells=rawItems.flatMap(it=>{
+    const text=it.str?.trim(); if(!text||!it.transform)return [];
+    const [a,b,,,x,y]=transform(viewport.transform,it.transform);
+    if(a<=0||Math.abs(b)>Math.abs(a)*.25)return [];
+    return [{text,x,y,cx:x+(it.width||0)/2}];
+  });
+  const dateHdr=/^(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday)\s+/i;
+  const year=+(cells.find(t=>dateHdr.test(t.text)&&/\b20\d{2}\b/.test(t.text))?.text.match(/\b20\d{2}\b/)?.[0]||today().year);
+  const dates=cells.flatMap(t=>{
+    if(!dateHdr.test(t.text))return [];
+    const d=readDate(t.text,year); return d?[{...t,...d,name:t.text.match(dateHdr)[0].trim()}]:[];
+  });
+  const labels=cells.filter(t=>/^(AM|PM)$/i.test(t.text));
+  const headerRows=[...new Set(labels.map(t=>t.y))].map(y=>labels.filter(t=>Math.abs(t.y-y)<3)).sort((a,b)=>b.length-a.length||a[0].y-b[0].y);
+  for(const header of headerRows){
+    const hy=header[0].y;
+    const candidates=dates.filter(d=>d.y<hy-3&&hy-d.y<120).sort((a,b)=>b.y-a.y);
+    if(!candidates.length)continue;
+    const days=candidates.filter(d=>Math.abs(d.y-candidates[0].y)<3).sort((a,b)=>a.cx-b.cx);
+    const columns=[...header].sort((a,b)=>a.cx-b.cx);
+    if(columns.length!==days.length*2||!columns.every((c,i)=>c.text.toUpperCase()===(i%2?'PM':'AM')))continue;
+    if(days.some((d,i)=>d.cx<(columns[i*2].cx-12)||d.cx>(columns[i*2+1].cx+12)))continue;
+    const gap=Math.min(...columns.slice(1).map((c,i)=>c.cx-columns[i].cx)); if(gap<12)continue;
+    const left=columns[0].cx-gap/2;
+    const meetingCode=cells.filter(c=>c.y<days[0].y-3).sort((a,b)=>a.y-b.y).map(c=>c.text.split(/\s*\(/)[0].trim()).find(t=>codeFrom(t))||'';
+    const dayData=days.map((d,i)=>{
+      const x=(columns[i*2].cx+columns[i*2+1].cx)/2;
+      const code=cells.filter(c=>c.y>d.y+3&&c.y<hy-3&&Math.abs(c.cx-x)<gap*.65&&codeFrom(c.text)).sort((a,b)=>Math.abs(a.cx-x)-Math.abs(b.cx-x))[0]?.text||'';
+      return {day:d.day,month:d.month,year:d.year,name:d.name,code};
+    });
+    const people=cells.filter(c=>c.y>hy+4&&c.x<left&&/^[\p{L}\p{M}][\p{L}\p{M} .’'\-]{1,90},\s*[\p{L}\p{M}][\p{L}\p{M} .’'\-]{0,90}$/u.test(c.text)).sort((a,b)=>a.y-b.y);
+    if(!people.length)continue;
+    const marks=cells.filter(c=>c.y>hy+4&&c.cx>left&&mark(c.text));
+    const boothLabels=cells.filter(c=>c.y>hy&&c.x<left).flatMap(c=>booths.filter(b=>norm(b)===norm(c.text)).map(booth=>({...c,booth})));
+    const unmatched=[],interpreters=[];
+    for(let i=0;i<people.length;i++){
+      const p=people[i], hint=[...boothLabels].sort((a,b)=>Math.abs(a.y-p.y)-Math.abs(b.y-p.y))[0]?.booth;
+      const alias=norm(p.text)==='forster francoise' ? 'Forster-Turpin, Francoise' : p.text;
+      const match=matchName(p.text)||matchName(alias)||matchName(p.text,hint);
+      if(!match){unmatched.push(p.text);continue;}
+      const nearbyRows=people.filter(q=>q!==p&&Math.abs(q.y-p.y)>2).map(q=>Math.abs(q.y-p.y));
+      const tol=Math.min(5,Math.min(...nearbyRows)*.38);
+      const byDay={};
+      for(let j=0;j<columns.length;j++){
+        const c=columns[j];
+        const token=marks.filter(t=>Math.abs(t.y-p.y)<=tol&&Math.abs(t.cx-c.cx)<gap*.43).sort((a,b)=>Math.abs(a.cx-c.cx)-Math.abs(b.cx-c.cx))[0];
+        if(token)(byDay[dateKey(dayData[Math.floor(j/2)])]??={AM:'',PM:''})[c.text.toUpperCase()]=mark(token.text);
+      }
+      interpreters.push({...match,rawName:p.text,marks:byDay});
+    }
+    return {meetingCode,days:dayData,interpreters,unmatched,sessionCount:columns.length};
+  }
+  return null;
+}
+
 const pdfBase='https://cdn.jsdelivr.net/npm/pdfjs-dist@6.4.299/build/';
-async function parsePDF(f){if(f.size>30*1024*1024)throw Error('Choose a PDF smaller than 30 MB.');const lib=await import(pdfBase+'pdf.min.mjs');lib.GlobalWorkerOptions.workerSrc=pdfBase+'pdf.worker.min.mjs';const task=lib.getDocument({data:new Uint8Array(await f.arrayBuffer()),isEvalSupported:false});try{const doc=await task.promise;if(doc.numPages>60)throw Error('This rota exceeds the 60-page limit.');const pages=[];for(let i=1;i<=doc.numPages;i++){const page=await doc.getPage(i);pages.push(readPage((await page.getTextContent()).items));page.cleanup()}return mergePages(pages)}finally{await task.destroy()}}
+async function parsePDF(f){if(f.size>30*1024*1024)throw Error('Choose a PDF smaller than 30 MB.');const lib=await import(pdfBase+'pdf.min.mjs');lib.GlobalWorkerOptions.workerSrc=pdfBase+'pdf.worker.min.mjs';const task=lib.getDocument({data:new Uint8Array(await f.arrayBuffer()),isEvalSupported:false});try{const doc=await task.promise;if(doc.numPages>60)throw Error('This rota exceeds the 60-page limit.');const pages=[];for(let i=1;i<=doc.numPages;i++){const page=await doc.getPage(i);const items=(await page.getTextContent()).items;pages.push(readAcrossPage(items,page.getViewport({scale:1}),lib.Util.transform)||readPage(items));page.cleanup()}return mergePages(pages)}finally{await task.destroy()}}
 $('upload').onclick=()=>$('pdf').click();$('pdf').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f||busy)return;busy=true;drawStatus();say('Reading rota locally…');try{const report=await parsePDF(f);const {rota,unmatched,sessions}=report;const marked=rota.interpreters.filter(p=>Object.values(p.marks).some(m=>works(m.AM)||works(m.PM)));if(!rota.days.length||!sessions||!marked.length)throw Error(`No usable working rota found (${rota.days.length} dates, ${sessions} session rows, ${rota.interpreters.length} matched names). Use a text-based rota or assign manually.`);pending=rota;$('reviewSummary').textContent=`${rota.meetingCode||'No meeting code detected'} · ${rota.days.length} days · ${marked.length} working interpreters${unmatched.length?' · '+unmatched.length+' unmatched columns':''}. Check the extracted list before applying.`;const reportLines=[];for(const d of rota.days){reportLines.push(`${d.name} (${dateKey(d)})`);for(const s of ['AM','PM'])reportLines.push('  '+s+': '+marked.filter(p=>works(p.marks[dateKey(d)]?.[s])).map(p=>`${codes[p.booth]} ${p.name}`).join(', '));}if(unmatched.length)reportLines.push('Not matched: '+unmatched.join(', '));if(rotaIsExpired(rota))reportLines.push('This rota has expired. Applying it will clear assignments.');$('reviewList').textContent=reportLines.join('\n');say('');$('review').returnValue='cancel';$('review').showModal()}catch(err){say('PDF import not applied: '+(err.message||'Unable to read this file.'))}finally{busy=false;drawStatus()}};
 $('review').onclose=()=>{if($('review').returnValue==='apply'&&pending){state.rotaData=pending;state.meetingTitle=pending.meetingCode||'Interpreter assignments';state.rotaAppliedDayKey='';newDay(state);draw();save()}pending=null};
 $('editTitle').onclick=()=>{const t=prompt('Meeting title',state.meetingTitle);if(t!==null&&clean(t)){state.meetingTitle=clean(t);draw();save()}};
